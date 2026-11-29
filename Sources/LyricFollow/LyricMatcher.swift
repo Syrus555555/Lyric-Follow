@@ -172,7 +172,8 @@ enum LyricMatcher {
     /// Decide whether to move off the current slide.
     /// - slides: words per cue (empty array = blank/disabled slide, never matched)
     /// - fresh: words heard since the current slide went live
-    static func evaluate(slides: [[String]], current: Int, fresh: [String], settings s: MatchSettings) -> MatchDecision {
+    static func evaluate(slides: [[String]], current: Int, fresh: [String], settings s: MatchSettings,
+                         hints: SongHints = SongHints()) -> MatchDecision {
         var d = MatchDecision()
         guard fresh.count >= s.minWords else {
             d.reason = "listening…"
@@ -203,7 +204,8 @@ enum LyricMatcher {
         }
 
         // Lead mode: the singer has reached the last few words of the current slide.
-        if s.mode == .lead, !curWords.isEmpty, cur.score >= s.threshold, heardFrac >= 0.5,
+        let extra = hints.extraConfirm[current] ?? 0   // learned: this team repeats / lingers here
+        if s.mode == .lead, !hints.noLead.contains(current), !curWords.isEmpty, cur.score >= s.threshold, heardFrac >= 0.5,
            cur.align.last >= curWords.count - s.leadWords, current + 1 < slides.count {
             d.target = current + 1
             d.reason = "reached end of slide \(current + 1)"
@@ -212,7 +214,7 @@ enum LyricMatcher {
 
         // Follow: the singer has started a later slide — confirmed by several words in a row.
         for (j, m) in candidates {
-            let needRun = min(s.confirmWords, slides[j].count)
+            let needRun = min(s.confirmWords + extra, slides[j].count)
             guard m.score >= s.threshold, m.run >= needRun else { continue }
             let clearlyBetter = m.score >= cur.score + 0.15
             // Repeated identical slides (e.g. chorus twice): most of the current slide has been
@@ -231,9 +233,17 @@ enum LyricMatcher {
             for k in slides.indices {
                 if k == current || k == current - 1 || slides[k].isEmpty || (k >= lower && k < upper) { continue }
                 let m = measureSlide(k)
-                let needRun = min(slides[k].count, max(s.confirmWords + 1, 4))
-                if m.run >= needRun, m.score >= max(0.8, s.threshold + 0.2), m.score >= cur.score + 0.3 {
-                    found.append((k, m.score))
+                if hints.learnedJumps.contains(k) {
+                    // The team has gone here from this slide before: same bar as the next slide.
+                    let needRun = min(slides[k].count, s.confirmWords + extra)
+                    if m.run >= needRun, m.score >= s.threshold + 0.05, m.score >= cur.score + 0.15 {
+                        found.append((k, m.score + 0.1))   // prefer learned jumps
+                    }
+                } else {
+                    let needRun = min(slides[k].count, max(s.confirmWords + 1 + extra, 4))
+                    if m.run >= needRun, m.score >= max(0.8, s.threshold + 0.2), m.score >= cur.score + 0.3 {
+                        found.append((k, m.score))
+                    }
                 }
             }
             if let top = found.map({ $0.1 }).max() {
@@ -241,8 +251,10 @@ enum LyricMatcher {
                 let near = found.filter { $0.1 >= top - 0.05 }.map { $0.0 }
                 let target = near.filter { $0 > current }.min() ?? near.max()!
                 d.target = target
-                d.scores[target] = top
-                d.reason = "jumped to slide \(target + 1) (\(Int(top * 100))% match)"
+                d.scores[target] = min(top, 1)
+                d.reason = hints.learnedJumps.contains(target)
+                    ? "jumped to slide \(target + 1) (learned from earlier)"
+                    : "jumped to slide \(target + 1) (\(Int(min(top, 1) * 100))% match)"
                 return d
             }
         }

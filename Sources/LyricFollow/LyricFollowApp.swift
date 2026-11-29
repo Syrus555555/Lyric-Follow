@@ -398,6 +398,21 @@ struct SettingsPanel: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("Learning") {
+                Toggle("Learn this team's habits", isOn: $model.learnEnabled)
+                Text("Remembers, per song, lines your team repeats, out-of-order jumps, and changes the operator undoes, then waits or jumps accordingly next time.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if model.presentation != nil {
+                    Text(model.learnedFacts == 0 ? "Nothing learned for this song yet." : "\(model.learnedFacts) thing\(model.learnedFacts == 1 ? "" : "s") learned for this song.")
+                        .font(.caption)
+                }
+                HStack {
+                    Button("Forget This Song") { model.forgetThisSong() }
+                        .disabled(model.presentation == nil)
+                    Button("Forget All") { model.forgetAllLearning() }
+                }
+            }
+
             Section("About") {
                 LabeledContent("Version", value: updater.currentVersionText)
                 Button(updater.isWorking ? "Checking…" : "Check for Updates") {

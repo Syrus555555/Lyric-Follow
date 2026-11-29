@@ -42,6 +42,8 @@ final class AppModel: ObservableObject {
     @Published var engine: RecognitionEngine { didSet { defaults.set(engine.rawValue, forKey: "engine") } }
     @Published var whisperModel: WhisperModelChoice { didSet { defaults.set(whisperModel.rawValue, forKey: "whisperModel.v2") } }
     @Published var primeWithLyrics: Bool { didSet { defaults.set(primeWithLyrics, forKey: "primeWithLyrics.v2"); updateWhisperPrompt() } }
+    @Published var learnEnabled: Bool { didSet { defaults.set(learnEnabled, forKey: "learnEnabled") } }
+    @Published var learnedFacts = 0
     @Published var autoStartNextSong: Bool { didSet { defaults.set(autoStartNextSong, forKey: "autoStartNextSong") } }
 
     // MARK: Live state
@@ -84,6 +86,8 @@ final class AppModel: ObservableObject {
     private var lastPlaylistLoad = Date.distantPast
     private var lastNextLoad = Date.distantPast
     private var failCount = 0
+    private let learning = LearningStore()
+    private var lastAuto: (from: Int, to: Int, time: Date, uuid: String)?
     private let cooldown: TimeInterval = 0.8
 
     init() {
@@ -106,6 +110,7 @@ final class AppModel: ObservableObject {
         whisperModel = WhisperModelChoice(rawValue: d.string(forKey: "whisperModel.v2") ?? "") ?? .largeTurbo
         primeWithLyrics = d.object(forKey: "primeWithLyrics.v2") as? Bool ?? true
         autoStartNextSong = d.object(forKey: "autoStartNextSong") as? Bool ?? true
+        learnEnabled = d.object(forKey: "learnEnabled") as? Bool ?? true
 
         locales = SFSpeechRecognizer.supportedLocales().sorted { $0.identifier < $1.identifier }
         listener = SpeechListener()
@@ -187,6 +192,7 @@ final class AppModel: ObservableObject {
             if contentChanged { presentation = p }
             if let p, contentChanged {
                 if songChanged {
+                    learnedFacts = learning.memory(for: p).factCount
                     let arr = p.arrangementName.map { " (\($0) arrangement)" } ?? ""
                     addLog("Loaded \"\(p.name)\"\(arr) — \(p.slides.count) slides")
                 } else {
@@ -256,6 +262,7 @@ final class AppModel: ObservableObject {
                 await loadPlaylist()
             }
             if liveSlide.index != currentIndex && Date().timeIntervalSince(lastTriggerTime) > 1.5 {
+                noteLeaving(from: currentIndex, to: liveSlide.index, manual: true)
                 currentIndex = liveSlide.index
                 resetFresh()
             }
@@ -306,10 +313,12 @@ final class AppModel: ObservableObject {
 
     // MARK: - Triggering
 
-    func trigger(_ index: Int, reason: String) {
+    func trigger(_ index: Int, reason: String, auto: Bool = false) {
         guard let client, let p = presentation, index >= 0, index < p.slides.count else { return }
         var target = index
         while target < p.slides.count - 1 && !p.slides[target].enabled { target += 1 }  // skip disabled
+        noteLeaving(from: currentIndex, to: target, manual: !auto)
+        lastAuto = auto ? (currentIndex, target, Date(), p.uuid) : nil
         lastTriggerTime = Date()
         currentIndex = target
         resetFresh()
@@ -323,6 +332,8 @@ final class AppModel: ObservableObject {
     /// Start the next song in the playlist at the given slide.
     func startNextSong(cue: Int, reason: String) {
         guard let client, let next = nextSong else { return }
+        noteLeaving(from: currentIndex, to: -1, manual: false)
+        lastAuto = nil
         lastTriggerTime = Date()
         addLog("→ Next song \"\(next.name)\", slide \(cue + 1): \(reason)")
         if let np = nextPresentation {
@@ -460,6 +471,109 @@ final class AppModel: ObservableObject {
             parts += np.slides.filter { $0.enabled && !$0.words.isEmpty }.prefix(2).map { $0.text }
         }
         whisper.promptText = parts.joined(separator: " ").replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private func evaluate() {
+        let all = committedTail + live
+        transcript = all.suffix(40).joined(separator: " ")
+        let fresh = freshWords()
+        freshTranscript = fresh.suffix(20).joined(separator: " ")
+
+        guard let p = presentation else { decisionText = "No active presentation"; return }
+        let slideWords = p.slides.map { $0.enabled ? $0.words : [] }
+        let hints = learnEnabled ? learning.hints(for: p, current: currentIndex) : SongHints()
+        let d = LyricMatcher.evaluate(slides: slideWords, current: currentIndex, fresh: fresh,
+                                      settings: settings, hints: hints)
+        scores = d.scores
+        decisionText = d.reason
+
+        // Near the end of the song, listen for the start of the next song in the playlist.
+        nextSongScore = nil
+        if d.target == nil, let np = nextPresentation, isOnFinalLyricSlide(p) {
+            let slides = np.slides.filter { $0.enabled && !$0.words.isEmpty }.prefix(3)
+            var best: (cue: Int, score: Double)? = nil
+            for s in slides {
+                let m = LyricMatcher.measure(tail: Array(fresh.suffix(settings.tailSize)), slide: s.words)
+                guard m.run >= min(confirmWords + 1, s.words.count) else { continue }
+                if best == nil || m.score > best!.score { best = (s.id, m.score) }
+            }
+            nextSongScore = best?.score
+            let needed = min(0.95, threshold + 0.15)   // stricter: changing songs is a big jump
+            if autoAdvance, autoStartNextSong, let best, fresh.count >= 4, best.score >= needed,
+               Date().timeIntervalSince(lastTriggerTime) > cooldown {
+                startNextSong(cue: best.cue, reason: "hearing next song (\(Int(best.score * 100))% match)")
+                return
+            }
+        }
+
+        guard autoAdvance, let target = d.target, target != currentIndex,
+              Date().timeIntervalSince(lastTriggerTime) > cooldown else { return }
+        trigger(target, reason: d.reason, auto: true)
+    }
+
+    // MARK: - Learning
+
+    /// Called whenever the live slide changes: learn repeats, corrections and out-of-order jumps.
+    private func noteLeaving(from: Int, to: Int, manual: Bool) {
+        guard learnEnabled, let p = presentation, from >= 0, from < p.slides.count else { return }
+        let slide = p.slides[from]
+        let fromKey = LearningStore.slideKey(slide)
+        guard !fromKey.isEmpty else { return }
+        var learned: [String] = []
+
+        // 1. Repeats: they sang well over this slide's worth of its own words before moving on.
+        let fresh = freshWords()
+        let n = slide.words.count
+        if n >= 3, Double(fresh.count) >= Double(n) * 1.7 {
+            // Sung through once, then (most of) it again before the next slide started.
+            let firstPass = Array(fresh.prefix(n))
+            let secondPass = Array(fresh.dropFirst(n).dropLast(min(confirmWords, max(0, fresh.count - n))))
+            let once = LyricMatcher.score(tail: firstPass, slide: slide.words)
+            let again = LyricMatcher.score(tail: secondPass, slide: slide.words)
+            if once >= 0.6, again >= 0.6, Double(secondPass.count) >= Double(n) * 0.6 {
+                learning.update(p) { $0.repeats[fromKey, default: 0] += 1 }
+                learned.append("the team repeats \"\(Self.preview(slide))\"")
+            }
+        }
+
+        if manual {
+            // 2. Corrections: the operator undid an automatic change within a few seconds.
+            if let a = lastAuto, a.uuid == p.uuid, Date().timeIntervalSince(a.time) < 6, a.to == from,
+               a.from >= 0, a.from < p.slides.count, to != a.to {
+                let undoneKey = LearningStore.slideKey(p.slides[a.from])
+                learning.update(p) { $0.corrections[undoneKey, default: 0] += 1 }
+                learned.append("wait longer before leaving \"\(Self.preview(p.slides[a.from]))\"")
+            }
+            // 3. Out-of-order jumps the operator made (e.g. back to the chorus).
+            if to >= 0, to < p.slides.count, to != from, to != from + 1, !p.slides[to].words.isEmpty {
+                let toKey = LearningStore.slideKey(p.slides[to])
+                learning.update(p) { $0.jumps[fromKey, default: [:]][toKey, default: 0] += 1 }
+                learned.append("from \"\(Self.preview(slide))\" the team may go to \"\(Self.preview(p.slides[to]))\"")
+            }
+        }
+        lastAuto = nil
+        if !learned.isEmpty {
+            learnedFacts = learning.memory(for: p).factCount
+            for l in learned { addLog("Learned: \(l)") }
+        }
+    }
+
+    func forgetThisSong() {
+        guard let p = presentation else { return }
+        learning.forget(p)
+        learnedFacts = 0
+        addLog("Forgot learned habits for \"\(p.name)\"")
+    }
+
+    func forgetAllLearning() {
+        learning.forgetAll()
+        learnedFacts = 0
+        addLog("Forgot all learned habits")
+    }
+
+    private static func preview(_ s: PPSlide) -> String {
+        let w = s.words.prefix(5).joined(separator: " ")
+        return s.words.count > 5 ? w + "…" : w
     }
 
     /// True when no lyric slides remain after the live one.
