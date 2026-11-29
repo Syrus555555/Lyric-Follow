@@ -1,0 +1,37 @@
+name: Build Mac app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build LyricFollow.app
+        run: ./build_app.sh
+
+      - name: Zip the app
+        run: ditto -c -k --keepParent build/LyricFollow.app LyricFollow-mac.zip
+
+      - name: Publish download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LyricFollow (build ${{ github.run_number }})
+          make_latest: true
+          files: LyricFollow-mac.zip
+          body: |
+            **To install:** download LyricFollow-mac.zip, double-click it, and drag LyricFollow into Applications.
+
+            **First launch:** macOS will say it can't verify the app. Click Done, then go to
+            System Settings → Privacy & Security, scroll down, and click **Open Anyway** next to LyricFollow.
+            You only need to do this once.
+
+            Requires an Apple Silicon Mac (M1 or newer) on macOS 13 or later.

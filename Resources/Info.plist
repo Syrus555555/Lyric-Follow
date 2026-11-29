@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>LyricFollow</string>
+    <key>CFBundleIdentifier</key><string>app.lyricfollow.LyricFollow</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>LyricFollow</string>
+    <key>CFBundleDisplayName</key><string>LyricFollow</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>LyricFollow listens to the worship audio so it can follow the lyrics and advance ProPresenter slides.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>LyricFollow uses speech recognition to work out which lyric line is being sung.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>LyricFollow connects to ProPresenter on your local network to read lyrics and trigger slides.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key><true/>
+        <key>NSAllowsLocalNetworking</key><true/>
+    </dict>
+</dict>
+</plist>
