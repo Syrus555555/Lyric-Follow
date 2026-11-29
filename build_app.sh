@@ -13,6 +13,12 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/LyricFollow" "$APP/Contents/MacOS/LyricFollow"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 
+# Stamp the build number (set by GitHub Actions) so the in-app updater can compare versions.
+if [ -n "${BUILD_NUMBER:-}" ]; then
+  plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Contents/Info.plist"
+  plutil -replace CFBundleShortVersionString -string "1.$BUILD_NUMBER" "$APP/Contents/Info.plist"
+fi
+
 # Ad-hoc signature so macOS will show the microphone / speech permission prompts.
 codesign --force --deep --sign - "$APP"
 

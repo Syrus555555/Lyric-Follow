@@ -49,6 +49,16 @@ Prefer Xcode? Open `Package.swift` in Xcode to edit and debug. To test the micro
 
 **Prime Whisper with upcoming lyrics** feeds the current and next slide to Whisper as a hint. It usually improves accuracy, but it can occasionally make Whisper "hear" a line before it's sung. It's off by default. Try it in rehearsal.
 
+### Playlists and the next song
+
+If the song is live from a ProPresenter **playlist**, LyricFollow reads the playlist and preloads the next song's lyrics. They appear under **Up next** at the bottom of the slide list. When you're on the last lyric slide and the band starts the next song, it brings that song up on the matching slide. Turn this off with **Start the next song in the playlist when it's sung**.
+
+Slides reload by themselves every few seconds, so edits in ProPresenter show up without restarting. You can also press **Reload Slides** (⌘R). Song **arrangements** are followed exactly, including repeated choruses.
+
+### Updates
+
+LyricFollow checks for a new version every time it opens. When there is one, a blue bar appears. Click **Install & Restart**. You can also use **LyricFollow → Check for Updates…**.
+
 ### Modes
 
 - **Lead** (default): advances when the singer reaches the last few words of the current slide, so the next line is already up when they need it, like a good human operator. Set how many words early with the stepper.

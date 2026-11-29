@@ -16,6 +16,8 @@ jobs:
 
       - name: Build LyricFollow.app
         run: ./build_app.sh
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
 
       - name: Zip the app
         run: ditto -c -k --keepParent build/LyricFollow.app LyricFollow-mac.zip
@@ -28,6 +30,8 @@ jobs:
           make_latest: true
           files: LyricFollow-mac.zip
           body: |
+            **Already have LyricFollow build 2 or newer?** It will offer this update by itself. Just click **Install & Restart**.
+
             **To install:** download LyricFollow-mac.zip, double-click it, and drag LyricFollow into Applications.
 
             **First launch:** macOS will say it can't verify the app. Click Done, then go to

@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Speech
 import CoreAudio
+import AppKit
 
 struct LogEntry: Identifiable {
     let id = UUID()
@@ -38,6 +39,7 @@ final class AppModel: ObservableObject {
     @Published var engine: RecognitionEngine { didSet { defaults.set(engine.rawValue, forKey: "engine") } }
     @Published var whisperModel: WhisperModelChoice { didSet { defaults.set(whisperModel.rawValue, forKey: "whisperModel") } }
     @Published var primeWithLyrics: Bool { didSet { defaults.set(primeWithLyrics, forKey: "primeWithLyrics"); updateWhisperPrompt() } }
+    @Published var autoStartNextSong: Bool { didSet { defaults.set(autoStartNextSong, forKey: "autoStartNextSong") } }
 
     // MARK: Live state
     @Published var isConnected = false
@@ -55,6 +57,10 @@ final class AppModel: ObservableObject {
     @Published var log: [LogEntry] = []
     @Published var devices: [AudioInputDevice] = []
     @Published var inputChannels = 0
+    @Published var playlist: PPPlaylistState?
+    @Published var nextSong: PPPlaylistItem?
+    @Published var nextPresentation: PPPresentation?
+    @Published var nextSongScore: Double?
 
     let locales: [Locale]
 
@@ -71,6 +77,9 @@ final class AppModel: ObservableObject {
     private var advanceMark = 0
     private var lastTriggerTime = Date.distantPast
     private var lastPresentationLoad = Date.distantPast
+    private var lastPlaylistLoad = Date.distantPast
+    private var lastNextLoad = Date.distantPast
+    private var failCount = 0
     private let cooldown: TimeInterval = 0.8
 
     init() {
@@ -89,6 +98,7 @@ final class AppModel: ObservableObject {
         engine = RecognitionEngine(rawValue: d.string(forKey: "engine") ?? "") ?? .whisper
         whisperModel = WhisperModelChoice(rawValue: d.string(forKey: "whisperModel") ?? "") ?? .smallEn
         primeWithLyrics = d.object(forKey: "primeWithLyrics") as? Bool ?? false
+        autoStartNextSong = d.object(forKey: "autoStartNextSong") as? Bool ?? true
 
         locales = SFSpeechRecognizer.supportedLocales().sorted { $0.identifier < $1.identifier }
         listener = SpeechListener()
@@ -123,6 +133,10 @@ final class AppModel: ObservableObject {
         connectionStatus = "Connecting…"
         presentation = nil
         currentIndex = -1
+        playlist = nil
+        nextSong = nil
+        nextPresentation = nil
+        failCount = 0
         Task {
             do {
                 let v = try await c.version()
@@ -158,15 +172,57 @@ final class AppModel: ObservableObject {
         lastPresentationLoad = Date()
         do {
             let p = try await client.activePresentation()
-            let changed = p?.uuid != presentation?.uuid
-            presentation = p
-            if let p {
-                if changed { addLog("Loaded \"\(p.name)\" — \(p.slides.count) slides") }
-                updateContextualStrings(p)
+            let songChanged = p?.uuid != presentation?.uuid
+            let contentChanged = p != presentation
+            if contentChanged { presentation = p }
+            if let p, contentChanged {
+                if songChanged {
+                    let arr = p.arrangementName.map { " (\($0) arrangement)" } ?? ""
+                    addLog("Loaded \"\(p.name)\"\(arr) — \(p.slides.count) slides")
+                } else {
+                    addLog("Slides updated in \"\(p.name)\" — \(p.slides.count) slides")
+                }
+                updateContextualStrings()
             }
-            if changed { resetFresh() }
+            if songChanged {
+                resetFresh()
+                await loadPlaylist()
+            }
         } catch {
             addLog("Couldn't load active presentation: \(error.localizedDescription)")
+        }
+    }
+
+    /// Reload slides now (also bound to ⌘R and the Reload button).
+    func reloadAll() {
+        Task {
+            await loadPresentation()
+            lastNextLoad = .distantPast
+            await loadPlaylist()
+        }
+    }
+
+    /// Read the active playlist and preload the lyrics of the next song.
+    func loadPlaylist() async {
+        guard let client else { return }
+        lastPlaylistLoad = Date()
+        let state = try? await client.playlistState()
+        if state != playlist { playlist = state }
+        let next = state?.nextSong
+        if next != nextSong {
+            nextSong = next
+            nextPresentation = nil
+            nextSongScore = nil
+            lastNextLoad = .distantPast
+        }
+        guard let next, let uuid = next.presentationUUID, !uuid.isEmpty,
+              Date().timeIntervalSince(lastNextLoad) > 10 else { return }
+        lastNextLoad = Date()
+        if let np = try? await client.presentation(uuid: uuid, arrangementUUID: next.arrangementUUID),
+           np != nextPresentation {
+            if nextPresentation == nil { addLog("Up next: \"\(np.name)\" — lyrics preloaded") }
+            nextPresentation = np
+            updateContextualStrings()
         }
     }
 
@@ -174,37 +230,63 @@ final class AppModel: ObservableObject {
         guard let client else { return }
         do {
             let liveSlide = try await client.currentSlideIndex()
+            failCount = 0
             if !isConnected {
                 isConnected = true
                 connectionStatus = "Connected"
+                addLog("Connected")
             }
             guard let liveSlide else { return }
             if presentation == nil || (!liveSlide.uuid.isEmpty && liveSlide.uuid != presentation?.uuid) {
                 await loadPresentation()
-            } else if Date().timeIntervalSince(lastPresentationLoad) > 15 {
-                await loadPresentation()   // pick up edits to slide text
+            } else if Date().timeIntervalSince(lastPresentationLoad) > 3 {
+                await loadPresentation()   // picks up slide edits made in ProPresenter
+            }
+            if Date().timeIntervalSince(lastPlaylistLoad) > 3 {
+                await loadPlaylist()
             }
             if liveSlide.index != currentIndex && Date().timeIntervalSince(lastTriggerTime) > 1.5 {
                 currentIndex = liveSlide.index
                 resetFresh()
             }
         } catch {
-            if isConnected { addLog("Lost connection: \(error.localizedDescription)") }
-            isConnected = false
-            connectionStatus = "Can't reach ProPresenter: \(error.localizedDescription)"
+            // Ride out the odd slow reply; only report a drop after 3 failures in a row.
+            failCount += 1
+            if failCount >= 3 {
+                if isConnected { addLog("Lost connection: \(error.localizedDescription)") }
+                isConnected = false
+                connectionStatus = "Can't reach ProPresenter: \(error.localizedDescription)"
+            }
         }
     }
 
-    private func updateContextualStrings(_ p: PPPresentation) {
-        // Bias the recognizer toward this song's lines.
+    func copyDebugInfo() {
+        guard let client else {
+            addLog("Connect to ProPresenter first, then copy debug info.")
+            return
+        }
+        Task {
+            let dump = await client.debugDump()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(dump, forType: .string)
+            addLog("Debug info copied to the clipboard (\(dump.count) characters).")
+        }
+    }
+
+    private func updateContextualStrings() {
+        // Bias the recognizer toward this song's lines and the start of the next song.
         var seen = Set<String>()
         var phrases: [String] = []
-        for s in p.slides where s.enabled {
-            for line in s.text.split(whereSeparator: \.isNewline) {
-                let t = line.trimmingCharacters(in: .whitespaces)
-                if !t.isEmpty, seen.insert(t.lowercased()).inserted { phrases.append(t) }
+        func add(_ slides: [PPSlide]) {
+            for s in slides where s.enabled {
+                for line in s.text.split(whereSeparator: \.isNewline) {
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    if !t.isEmpty, seen.insert(t.lowercased()).inserted { phrases.append(t) }
+                }
             }
         }
+        if let p = presentation { add(p.slides) }
+        if let np = nextPresentation { add(Array(np.slides.prefix(3))) }
         let newStrings = Array(phrases.prefix(100))
         if newStrings != listener.contextualStrings {
             listener.contextualStrings = newStrings
@@ -228,7 +310,35 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func next() { trigger(currentIndex + 1, reason: "manual next") }
+    /// Start the next song in the playlist at the given slide.
+    func startNextSong(cue: Int, reason: String) {
+        guard let client, let next = nextSong else { return }
+        lastTriggerTime = Date()
+        addLog("→ Next song \"\(next.name)\", slide \(cue + 1): \(reason)")
+        if let np = nextPresentation {
+            presentation = np
+            currentIndex = cue
+        }
+        nextSong = nil
+        nextPresentation = nil
+        nextSongScore = nil
+        lastPresentationLoad = .distantPast
+        lastPlaylistLoad = .distantPast
+        resetFresh()
+        updateContextualStrings()
+        Task {
+            do { try await client.triggerPlaylistItem(index: next.index, cue: cue) }
+            catch { addLog("Couldn't start next song: \(error.localizedDescription)") }
+        }
+    }
+
+    func next() {
+        if let p = presentation, currentIndex >= p.slides.count - 1, nextSong != nil {
+            startNextSong(cue: 0, reason: "manual next")
+        } else {
+            trigger(currentIndex + 1, reason: "manual next")
+        }
+    }
     func previous() { trigger(max(0, currentIndex - 1), reason: "manual previous") }
 
     // MARK: - Listening
@@ -347,9 +457,33 @@ final class AppModel: ObservableObject {
         scores = d.scores
         decisionText = d.reason
 
+        // Near the end of the song, listen for the start of the next song in the playlist.
+        nextSongScore = nil
+        if d.target == nil, let np = nextPresentation, isOnFinalLyricSlide(p) {
+            let slides = np.slides.filter { $0.enabled && !$0.words.isEmpty }.prefix(3)
+            var best: (cue: Int, score: Double)? = nil
+            for s in slides {
+                let sc = LyricMatcher.score(tail: Array(fresh.suffix(settings.tailSize)), slide: s.words)
+                if best == nil || sc > best!.score { best = (s.id, sc) }
+            }
+            nextSongScore = best?.score
+            let needed = min(0.95, threshold + 0.15)   // stricter: changing songs is a big jump
+            if autoAdvance, autoStartNextSong, let best, fresh.count >= 4, best.score >= needed,
+               Date().timeIntervalSince(lastTriggerTime) > cooldown {
+                startNextSong(cue: best.cue, reason: "hearing next song (\(Int(best.score * 100))% match)")
+                return
+            }
+        }
+
         guard autoAdvance, let target = d.target, target != currentIndex,
               Date().timeIntervalSince(lastTriggerTime) > cooldown else { return }
         trigger(target, reason: d.reason)
+    }
+
+    /// True when no lyric slides remain after the live one.
+    private func isOnFinalLyricSlide(_ p: PPPresentation) -> Bool {
+        guard let lastLyric = p.slides.lastIndex(where: { $0.enabled && !$0.words.isEmpty }) else { return true }
+        return currentIndex >= lastLyric
     }
 
     private func addLog(_ s: String) {

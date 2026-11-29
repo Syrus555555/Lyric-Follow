@@ -114,6 +114,12 @@ enum LyricMatcher {
         return Alignment(matched: dp[m][n], first: first, last: last)
     }
 
+    /// Fraction of `tail` words that line up with `slide` (0–1).
+    static func score(tail: [String], slide: [String]) -> Double {
+        guard !tail.isEmpty, !slide.isEmpty else { return 0 }
+        return Double(align(tail, slide).matched) / Double(min(tail.count, slide.count))
+    }
+
     /// Decide whether to move off the current slide.
     /// - slides: words per cue (empty array = blank/disabled slide, never matched)
     /// - fresh: words heard since the current slide went live

@@ -5,14 +5,20 @@ import AppKit
 struct LyricFollowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var model = AppModel()
+    @StateObject private var updater = Updater()
 
     var body: some Scene {
         WindowGroup("LyricFollow") {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(updater)
                 .frame(minWidth: 980, minHeight: 640)
+                .task { await updater.check(silent: true) }
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Task { await updater.check(silent: false) } }
+            }
             CommandMenu("Control") {
                 Button(model.isListening ? "Stop Listening" : "Start Listening") { model.toggleListening() }
                     .keyboardShortcut("l", modifiers: .command)
@@ -23,7 +29,7 @@ struct LyricFollowApp: App {
                     .keyboardShortcut(.rightArrow, modifiers: .command)
                 Button("Previous Slide") { model.previous() }
                     .keyboardShortcut(.leftArrow, modifiers: .command)
-                Button("Reload Slides") { Task { await model.loadPresentation() } }
+                Button("Reload Slides") { model.reloadAll() }
                     .keyboardShortcut("r", modifiers: .command)
             }
         }
@@ -50,6 +56,7 @@ struct ContentView: View {
                 .frame(width: 330)
             Divider()
             VStack(spacing: 0) {
+                UpdateBanner()
                 StatusBar()
                 Divider()
                 SlideList()
@@ -64,15 +71,22 @@ struct ContentView: View {
 struct StatusBar: View {
     @EnvironmentObject var model: AppModel
 
+    private var subtitle: String {
+        guard let p = model.presentation else { return "Click a slide of the song in ProPresenter to make it active." }
+        var parts = ["Slide \(model.currentIndex + 1) of \(p.slides.count)"]
+        if let a = p.arrangementName { parts.append(a) }
+        if let next = model.nextSong { parts.append("Up next: \(next.name)") }
+        parts.append(model.decisionText)
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.presentation?.name ?? "No active presentation")
                     .font(.title3.weight(.semibold))
                     .lineLimit(1)
-                Text(model.presentation == nil
-                     ? "Click a slide of the song in ProPresenter to make it active."
-                     : "Slide \(model.currentIndex + 1) of \(model.presentation?.slides.count ?? 0) · \(model.decisionText)")
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -121,6 +135,32 @@ struct SlideList: View {
                             .id(slide.id)
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) { model.trigger(slide.id, reason: "double-clicked") }
+                    }
+                    if let next = model.nextSong {
+                        Section {
+                            if let np = model.nextPresentation {
+                                ForEach(np.slides.filter { $0.enabled && !$0.words.isEmpty }.prefix(3)) { slide in
+                                    SlideRow(slide: slide, isCurrent: false, score: nil)
+                                        .opacity(0.75)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture(count: 2) { model.startNextSong(cue: slide.id, reason: "double-clicked") }
+                                }
+                            } else {
+                                Text(next.presentationUUID == nil
+                                     ? "This ProPresenter version doesn't share the next song's lyrics, so it will be loaded when it goes live."
+                                     : "Loading lyrics…")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } header: {
+                            HStack {
+                                Text("UP NEXT IN \(model.playlist?.playlistName.uppercased() ?? "PLAYLIST"): \(next.name)")
+                                    .font(.caption.weight(.bold))
+                                Spacer()
+                                if let sc = model.nextSongScore {
+                                    Text("\(Int(sc * 100))% match").font(.caption2.monospacedDigit())
+                                }
+                            }
+                        }
                     }
                 } else {
                     Text("Waiting for ProPresenter… Connect on the left, then click the first slide of a song in ProPresenter.")
@@ -261,6 +301,7 @@ struct LevelMeter: View {
 
 struct SettingsPanel: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var updater: Updater
 
     var body: some View {
         Form {
@@ -274,6 +315,16 @@ struct SettingsPanel: View {
                 HStack {
                     Button(model.isConnected ? "Reconnect" : "Connect") { model.connect() }
                     if model.isConnected { Button("Disconnect") { model.disconnect() } }
+                }
+                HStack {
+                    Button("Reload Slides") { model.reloadAll() }
+                        .help("Slides also refresh automatically every few seconds (⌘R)")
+                    Button("Copy Debug Info") { model.copyDebugInfo() }
+                        .help("Copies what ProPresenter is reporting, to paste when asking for help")
+                }
+                if let pl = model.playlist {
+                    Text("Playlist: \(pl.playlistName)" + (model.nextSong.map { " · next: \($0.name)" } ?? " · last song"))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
 
@@ -330,8 +381,49 @@ struct SettingsPanel: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Stepper("Look ahead \(model.lookahead) slides", value: $model.lookahead, in: 1...8)
+                Toggle("Start the next song in the playlist when it's sung", isOn: $model.autoStartNextSong)
+                Text("On the last slide, LyricFollow listens for the first lines of the next song and brings it up.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("About") {
+                LabeledContent("Version", value: updater.currentVersionText)
+                Button(updater.isWorking ? "Checking…" : "Check for Updates") {
+                    Task { await updater.check(silent: false) }
+                }
+                .disabled(updater.isWorking)
+                if !updater.status.isEmpty {
+                    Text(updater.status).font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+struct UpdateBanner: View {
+    @EnvironmentObject var updater: Updater
+
+    var body: some View {
+        if let rel = updater.available {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(.white)
+                Text("A new version of LyricFollow is ready (build \(rel.build)).")
+                    .foregroundStyle(.white)
+                    .font(.callout.weight(.semibold))
+                if updater.isWorking {
+                    Text(updater.status).foregroundStyle(.white.opacity(0.85)).font(.caption)
+                }
+                Spacer()
+                Button("Later") { updater.available = nil }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.white)
+                Button("Install & Restart") { Task { await updater.install() } }
+                    .disabled(updater.isWorking)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.accentColor)
+        }
     }
 }
