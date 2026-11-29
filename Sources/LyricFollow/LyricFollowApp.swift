@@ -232,6 +232,12 @@ struct TranscriptPanel: View {
                 HStack {
                     Text("Hearing").font(.headline)
                     LevelMeter(level: model.level)
+                    if let t = model.aiLatency, model.isListening, model.engine == .whisper {
+                        Text("AI \(String(format: "%.1f", t)) s")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(t > 1.6 ? .orange : .secondary)
+                            .help("How long the AI takes to process each moment of audio")
+                    }
                     Spacer()
                     Text(model.listenStatus).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -336,8 +342,9 @@ struct SettingsPanel: View {
                     Picker("Model", selection: $model.whisperModel) {
                         ForEach(WhisperModelChoice.allCases) { m in Text(m.label).tag(m) }
                     }
-                    Toggle("Prime Whisper with upcoming lyrics", isOn: $model.primeWithLyrics)
-                    Text("Runs OpenAI's Whisper model on this Mac. The model downloads once (internet needed the first time). After that it works offline. Priming improves accuracy but can occasionally make Whisper 'hear' a lyric early.")
+                    Toggle("Hint the AI with the song title and upcoming lyrics", isOn: $model.primeWithLyrics)
+                    Toggle("Vocal focus filter (cuts bass and kick drum)", isOn: $model.vocalFilter)
+                    Text("Runs OpenAI's Whisper model on this Mac. The model downloads once (internet needed the first time). After that it works offline.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Toggle("Prefer on-device recognition", isOn: $model.preferOnDevice)
@@ -373,7 +380,12 @@ struct SettingsPanel: View {
                 .pickerStyle(.radioGroup)
                 if model.mode == .lead {
                     Stepper("Advance \(model.leadWords) words before end", value: $model.leadWords, in: 1...8)
+                } else {
+                    Stepper("Words in a row to switch: \(model.confirmWords)", value: $model.confirmWords, in: 1...6)
+                    Text("Repeated lines and ad-libs won't move the slide until this many words of the next slide are heard.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                Toggle("Jump to a chorus/verse anywhere in the song", isOn: $model.jumpAnywhere)
                 VStack(alignment: .leading) {
                     Text("Match strictness: \(Int(model.threshold * 100))%")
                     Slider(value: $model.threshold, in: 0.4...0.9, step: 0.05)

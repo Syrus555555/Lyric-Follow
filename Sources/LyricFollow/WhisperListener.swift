@@ -12,9 +12,9 @@ enum WhisperModelChoice: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .baseEn: return "Base · English (fast, ~150 MB)"
-        case .smallEn: return "Small · English (recommended, ~500 MB)"
-        case .largeTurbo: return "Large v3 Turbo · best, Apple Silicon (~630 MB)"
+        case .baseEn: return "Base · English (fastest, ~150 MB)"
+        case .smallEn: return "Small · English (fast, ~500 MB)"
+        case .largeTurbo: return "Large v3 Turbo · most accurate (recommended, ~630 MB)"
         case .small: return "Small · multilingual (~500 MB)"
         }
     }
@@ -31,9 +31,21 @@ final class WhisperAudioSink: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
     private var lastLevel = CFAbsoluteTimeGetCurrent()
+    private var filterOn = true
+    // High-pass biquad state (removes bass guitar / kick drum rumble below ~150 Hz).
+    private var x1: Float = 0, x2: Float = 0, y1: Float = 0, y2: Float = 0
+    private let hp: (b0: Float, b1: Float, b2: Float, a1: Float, a2: Float) = {
+        let fs = 16_000.0, fc = 150.0, q = 0.707
+        let w0 = 2 * Double.pi * fc / fs
+        let alpha = sin(w0) / (2 * q), c = cos(w0)
+        let a0 = 1 + alpha
+        return (Float((1 + c) / 2 / a0), Float(-(1 + c) / a0), Float((1 + c) / 2 / a0),
+                Float(-2 * c / a0), Float((1 - alpha) / a0))
+    }()
     var onLevel: (@Sendable (Float) -> Void)?
 
     func setChannel(_ c: Int) { lock.lock(); channel = c; lock.unlock() }
+    func setFilter(_ on: Bool) { lock.lock(); filterOn = on; lock.unlock() }
 
     func clear() { lock.lock(); samples.removeAll(keepingCapacity: true); lock.unlock() }
 
@@ -44,7 +56,7 @@ final class WhisperAudioSink: @unchecked Sendable {
     }
 
     func process(_ buffer: AVAudioPCMBuffer) {
-        lock.lock(); let ch = channel; lock.unlock()
+        lock.lock(); let ch = channel; let useFilter = filterOn; lock.unlock()
         let mono = BufferSink.mono(buffer, channel: ch) ?? buffer
 
         if converter == nil || converter?.inputFormat != mono.format {
@@ -68,7 +80,15 @@ final class WhisperAudioSink: @unchecked Sendable {
         }
         guard error == nil, out.frameLength > 0, let data = out.floatChannelData?[0] else { return }
         let n = Int(out.frameLength)
-        let chunk = Array(UnsafeBufferPointer(start: data, count: n))
+        var chunk = Array(UnsafeBufferPointer(start: data, count: n))
+        if useFilter {
+            for i in 0..<n {
+                let x = chunk[i]
+                let y = hp.b0 * x + hp.b1 * x1 + hp.b2 * x2 - hp.a1 * y1 - hp.a2 * y2
+                x2 = x1; x1 = x; y2 = y1; y1 = y
+                chunk[i] = y
+            }
+        }
 
         lock.lock()
         samples.append(contentsOf: chunk)
@@ -113,8 +133,10 @@ final class WhisperListener {
     var onCommit: (([String]) -> Void)?
     var onLevel: ((Float) -> Void)?
     var onStatus: ((String) -> Void)?
+    var onLatency: ((Double) -> Void)?
 
-    var model: WhisperModelChoice = .smallEn
+    var model: WhisperModelChoice = .largeTurbo
+    var vocalFilter = true { didSet { sink.setFilter(vocalFilter) } }
     var language: String? = "en"
     /// Lyrics to prime Whisper with (current + next slides). Empty = no prompt.
     var promptText = ""
@@ -131,8 +153,10 @@ final class WhisperListener {
     private var loopTask: Task<Void, Never>?
     private var committedTail: [String] = []
     private var lastTranscribe = Date.distantPast
-    private let windowLength: Double = 5.0
-    private let step: Double = 1.0
+    private let windowLength: Double = 4.0
+    private let step: Double = 0.5
+    private var avgLatency: Double = 0
+    private var slowWarned = false
 
     func setChannel(_ c: Int) { sink.setChannel(c) }
 
@@ -161,6 +185,9 @@ final class WhisperListener {
 
         sink.clear()
         sink.setChannel(channel)
+        sink.setFilter(vocalFilter)
+        avgLatency = 0
+        slowWarned = false
         sink.onLevel = { [weak self] level in
             Task { @MainActor in self?.onLevel?(level) }
         }
@@ -229,8 +256,16 @@ final class WhisperListener {
         }
 
         do {
+            let t0 = Date()
             let results = try await whisper.transcribe(audioArray: audio, decodeOptions: options)
             guard isRunning else { return }
+            let took = Date().timeIntervalSince(t0)
+            avgLatency = avgLatency == 0 ? took : avgLatency * 0.8 + took * 0.2
+            onLatency?(avgLatency)
+            if avgLatency > 1.6 && !slowWarned {
+                slowWarned = true
+                onStatus?("Whisper \(model.rawValue) is running slowly on this Mac (\(String(format: "%.1f", avgLatency)) s). Try the Small model for faster slide changes.")
+            }
             let text = results.map { $0.text }.joined(separator: " ")
             let words = LyricText.words(Self.stripAnnotations(text))
             let wasRecent = Date().timeIntervalSince(lastTranscribe) < windowLength

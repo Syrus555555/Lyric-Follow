@@ -28,7 +28,10 @@ final class AppModel: ObservableObject {
     @Published var host: String { didSet { defaults.set(host, forKey: "host") } }
     @Published var port: Int { didSet { defaults.set(port, forKey: "port") } }
     @Published var autoAdvance: Bool { didSet { defaults.set(autoAdvance, forKey: "autoAdvance"); if autoAdvance { resetFresh() } } }
-    @Published var mode: MatchMode { didSet { defaults.set(mode.rawValue, forKey: "mode") } }
+    @Published var mode: MatchMode { didSet { defaults.set(mode.rawValue, forKey: "mode.v2") } }
+    @Published var confirmWords: Int { didSet { defaults.set(confirmWords, forKey: "confirmWords") } }
+    @Published var jumpAnywhere: Bool { didSet { defaults.set(jumpAnywhere, forKey: "jumpAnywhere") } }
+    @Published var vocalFilter: Bool { didSet { defaults.set(vocalFilter, forKey: "vocalFilter"); whisper.vocalFilter = vocalFilter } }
     @Published var threshold: Double { didSet { defaults.set(threshold, forKey: "threshold") } }
     @Published var leadWords: Int { didSet { defaults.set(leadWords, forKey: "leadWords") } }
     @Published var lookahead: Int { didSet { defaults.set(lookahead, forKey: "lookahead") } }
@@ -37,8 +40,8 @@ final class AppModel: ObservableObject {
     @Published var channel: Int { didSet { defaults.set(channel, forKey: "channel"); listener.setChannel(channel); whisper.setChannel(channel) } }
     @Published var preferOnDevice: Bool { didSet { defaults.set(preferOnDevice, forKey: "preferOnDevice") } }
     @Published var engine: RecognitionEngine { didSet { defaults.set(engine.rawValue, forKey: "engine") } }
-    @Published var whisperModel: WhisperModelChoice { didSet { defaults.set(whisperModel.rawValue, forKey: "whisperModel") } }
-    @Published var primeWithLyrics: Bool { didSet { defaults.set(primeWithLyrics, forKey: "primeWithLyrics"); updateWhisperPrompt() } }
+    @Published var whisperModel: WhisperModelChoice { didSet { defaults.set(whisperModel.rawValue, forKey: "whisperModel.v2") } }
+    @Published var primeWithLyrics: Bool { didSet { defaults.set(primeWithLyrics, forKey: "primeWithLyrics.v2"); updateWhisperPrompt() } }
     @Published var autoStartNextSong: Bool { didSet { defaults.set(autoStartNextSong, forKey: "autoStartNextSong") } }
 
     // MARK: Live state
@@ -57,6 +60,7 @@ final class AppModel: ObservableObject {
     @Published var log: [LogEntry] = []
     @Published var devices: [AudioInputDevice] = []
     @Published var inputChannels = 0
+    @Published var aiLatency: Double?
     @Published var playlist: PPPlaylistState?
     @Published var nextSong: PPPlaylistItem?
     @Published var nextPresentation: PPPresentation?
@@ -87,7 +91,10 @@ final class AppModel: ObservableObject {
         host = d.string(forKey: "host") ?? "127.0.0.1"
         port = d.object(forKey: "port") as? Int ?? 1025
         autoAdvance = d.object(forKey: "autoAdvance") as? Bool ?? true
-        mode = MatchMode(rawValue: d.string(forKey: "mode") ?? "") ?? .lead
+        mode = MatchMode(rawValue: d.string(forKey: "mode.v2") ?? "") ?? .follow
+        confirmWords = d.object(forKey: "confirmWords") as? Int ?? 3
+        jumpAnywhere = d.object(forKey: "jumpAnywhere") as? Bool ?? true
+        vocalFilter = d.object(forKey: "vocalFilter") as? Bool ?? true
         threshold = d.object(forKey: "threshold") as? Double ?? 0.6
         leadWords = d.object(forKey: "leadWords") as? Int ?? 3
         lookahead = d.object(forKey: "lookahead") as? Int ?? 3
@@ -96,8 +103,8 @@ final class AppModel: ObservableObject {
         channel = d.object(forKey: "channel") as? Int ?? -1
         preferOnDevice = d.object(forKey: "preferOnDevice") as? Bool ?? true
         engine = RecognitionEngine(rawValue: d.string(forKey: "engine") ?? "") ?? .whisper
-        whisperModel = WhisperModelChoice(rawValue: d.string(forKey: "whisperModel") ?? "") ?? .smallEn
-        primeWithLyrics = d.object(forKey: "primeWithLyrics") as? Bool ?? false
+        whisperModel = WhisperModelChoice(rawValue: d.string(forKey: "whisperModel.v2") ?? "") ?? .largeTurbo
+        primeWithLyrics = d.object(forKey: "primeWithLyrics.v2") as? Bool ?? true
         autoStartNextSong = d.object(forKey: "autoStartNextSong") as? Bool ?? true
 
         locales = SFSpeechRecognizer.supportedLocales().sorted { $0.identifier < $1.identifier }
@@ -112,6 +119,8 @@ final class AppModel: ObservableObject {
             self?.listenStatus = s
             self?.addLog(s)
         }
+        whisper.vocalFilter = vocalFilter
+        whisper.onLatency = { [weak self] t in self?.aiLatency = t }
         whisper.onCommit = { [weak self] words in self?.commit(words) }
         whisper.onLevel = { [weak self] l in self?.level = l }
         whisper.onStatus = { [weak self] s in
@@ -121,7 +130,8 @@ final class AppModel: ObservableObject {
     }
 
     var settings: MatchSettings {
-        MatchSettings(mode: mode, threshold: threshold, leadWords: leadWords, lookahead: lookahead)
+        MatchSettings(mode: mode, threshold: threshold, leadWords: leadWords, lookahead: lookahead,
+                      confirmWords: confirmWords, jumpAnywhere: jumpAnywhere)
     }
 
     // MARK: - ProPresenter connection
@@ -437,47 +447,19 @@ final class AppModel: ObservableObject {
 
     /// Optionally prime Whisper with the lyrics it's about to hear (current + next slide).
     private func updateWhisperPrompt() {
-        guard primeWithLyrics, let p = presentation, currentIndex >= 0 else {
+        guard primeWithLyrics, let p = presentation else {
             whisper.promptText = ""
             return
         }
-        let upcoming = p.slides.dropFirst(currentIndex).prefix(2).filter { $0.enabled }.map { $0.text }
-        whisper.promptText = upcoming.joined(separator: " ").replacingOccurrences(of: "\n", with: " ")
-    }
-
-    private func evaluate() {
-        let all = committedTail + live
-        transcript = all.suffix(40).joined(separator: " ")
-        let fresh = freshWords()
-        freshTranscript = fresh.suffix(20).joined(separator: " ")
-
-        guard let p = presentation else { decisionText = "No active presentation"; return }
-        let slideWords = p.slides.map { $0.enabled ? $0.words : [] }
-        let d = LyricMatcher.evaluate(slides: slideWords, current: currentIndex, fresh: fresh, settings: settings)
-        scores = d.scores
-        decisionText = d.reason
-
-        // Near the end of the song, listen for the start of the next song in the playlist.
-        nextSongScore = nil
-        if d.target == nil, let np = nextPresentation, isOnFinalLyricSlide(p) {
-            let slides = np.slides.filter { $0.enabled && !$0.words.isEmpty }.prefix(3)
-            var best: (cue: Int, score: Double)? = nil
-            for s in slides {
-                let sc = LyricMatcher.score(tail: Array(fresh.suffix(settings.tailSize)), slide: s.words)
-                if best == nil || sc > best!.score { best = (s.id, sc) }
-            }
-            nextSongScore = best?.score
-            let needed = min(0.95, threshold + 0.15)   // stricter: changing songs is a big jump
-            if autoAdvance, autoStartNextSong, let best, fresh.count >= 4, best.score >= needed,
-               Date().timeIntervalSince(lastTriggerTime) > cooldown {
-                startNextSong(cue: best.cue, reason: "hearing next song (\(Int(best.score * 100))% match)")
-                return
-            }
+        // Song title + the lyrics about to be sung. On the last slide, include the next song too.
+        let start = max(currentIndex, 0)
+        var parts = ["\(p.name)."]
+        parts += p.slides.dropFirst(start).filter { $0.enabled && !$0.words.isEmpty }.prefix(3).map { $0.text }
+        if let np = nextPresentation, isOnFinalLyricSlide(p) {
+            parts.append("\(np.name).")
+            parts += np.slides.filter { $0.enabled && !$0.words.isEmpty }.prefix(2).map { $0.text }
         }
-
-        guard autoAdvance, let target = d.target, target != currentIndex,
-              Date().timeIntervalSince(lastTriggerTime) > cooldown else { return }
-        trigger(target, reason: d.reason)
+        whisper.promptText = parts.joined(separator: " ").replacingOccurrences(of: "\n", with: " ")
     }
 
     /// True when no lyric slides remain after the live one.

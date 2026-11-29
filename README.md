@@ -59,10 +59,18 @@ Slides reload by themselves every few seconds, so edits in ProPresenter show up 
 
 LyricFollow checks for a new version every time it opens. When there is one, a blue bar appears. Click **Install & Restart**. You can also use **LyricFollow → Check for Updates…**.
 
+### Recognition tips for a worship team
+
+- **Large v3 Turbo** is now the default and is the most accurate. The **AI 0.6 s** readout under "Hearing" shows its speed. If it goes orange on your Mac, switch to **Small**.
+- **Hint the AI** (on by default) gives Whisper the song title and the next few lines. This helps a lot with harmonies and four-part vocals.
+- **Vocal focus filter** cuts bass and kick drum before the AI listens.
+- Ad-libs like "come on church", "yeah" and "sing it" are ignored when matching, unless they're actually on the slide.
+
 ### Modes
 
-- **Lead** (default): advances when the singer reaches the last few words of the current slide, so the next line is already up when they need it, like a good human operator. Set how many words early with the stepper.
-- **Follow:** switches only once it hears the next slide being sung. It's safer, but the slide changes a beat late.
+- **Lead:** advances when the singer reaches the last few words of the current slide, so the next line is already up when they need it, like a good human operator. Set how many words early with the stepper.
+- **Follow** (now the default): switches only once it hears several words *in a row* from the next slide (**Words in a row to switch**, default 3). Repeating a line or ad-libbing won't move it on.
+- **Jump to a chorus/verse anywhere** (on by default): if the band goes to a part that isn't next, it jumps there. When the same chorus appears several times, it picks the nearest one ahead.
 
 ### Controls
 

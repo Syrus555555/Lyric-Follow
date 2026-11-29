@@ -48,14 +48,14 @@ enum MatchMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .follow: return "Follow (switch when next slide is sung)"
-        case .lead: return "Lead (switch on last words of slide)"
+        case .follow: return "Follow: wait to hear the next slide's words (recommended)"
+        case .lead: return "Lead: switch on the last words of each slide"
         }
     }
 }
 
 struct MatchSettings {
-    var mode: MatchMode = .lead
+    var mode: MatchMode = .follow
     /// Fraction of recent words that must match a slide (0–1).
     var threshold: Double = 0.6
     /// Lead mode: advance when this many words from the end of the slide are reached.
@@ -65,7 +65,12 @@ struct MatchSettings {
     /// Minimum new words heard before any decision.
     var minWords: Int = 3
     /// How many of the most recent words are compared to slides.
-    var tailSize: Int = 6
+    var tailSize: Int = 8
+    /// Words in a row from the next slide that must be heard before switching
+    /// (stops repeated lines and ad-libs from moving it on).
+    var confirmWords: Int = 3
+    /// Jump to a chorus/verse elsewhere in the song when it's clearly being sung.
+    var jumpAnywhere: Bool = true
 }
 
 struct Alignment {
@@ -81,7 +86,27 @@ struct MatchDecision {
     var scores: [Int: Double] = [:]
 }
 
+struct SlideScore {
+    let score: Double      // fraction of (cleaned) recent words that line up with the slide
+    let align: Alignment
+    let run: Int           // longest run of consecutive words matching the slide in order
+    static let zero = SlideScore(score: 0, align: .empty, run: 0)
+}
+
 enum LyricMatcher {
+    /// Ad-libs and worship-leader prompts. Ignored when matching a slide, unless that slide contains them.
+    static let fillers: Set<String> = [
+        "yeah", "yea", "yes", "oh", "ooh", "oooh", "ah", "aah", "hey", "whoa", "woah", "uh", "mm", "hmm",
+        "come", "on", "cmon", "church", "everybody", "sing", "it", "lets", "go", "again", "one", "more",
+        "time", "say", "lift", "your", "voice", "hands", "up", "louder", "praise", "him", "lord", "jesus",
+        "god", "hallelujah", "na", "la",
+    ]
+
+    static func clean(_ tail: [String], for slide: [String]) -> [String] {
+        let sw = Set(slide)
+        return tail.filter { !(fillers.contains($0) && !sw.contains($0)) }
+    }
+
     /// Fuzzy longest-common-subsequence alignment of recent words against a slide's words.
     static func align(_ tail: [String], _ slide: [String]) -> Alignment {
         let m = tail.count, n = slide.count
@@ -114,10 +139,34 @@ enum LyricMatcher {
         return Alignment(matched: dp[m][n], first: first, last: last)
     }
 
+    /// Longest run of consecutive tail words that match consecutive slide words.
+    static func longestRun(_ tail: [String], _ slide: [String]) -> Int {
+        guard !tail.isEmpty, !slide.isEmpty else { return 0 }
+        var best = 0
+        var prev = Array(repeating: 0, count: slide.count + 1)
+        for i in 0..<tail.count {
+            var cur = Array(repeating: 0, count: slide.count + 1)
+            for j in 0..<slide.count where LyricText.similar(tail[i], slide[j]) {
+                cur[j + 1] = prev[j] + 1
+                best = max(best, cur[j + 1])
+            }
+            prev = cur
+        }
+        return best
+    }
+
+    static func measure(tail: [String], slide: [String]) -> SlideScore {
+        guard !slide.isEmpty else { return .zero }
+        let t = clean(tail, for: slide)
+        guard !t.isEmpty else { return .zero }
+        let a = align(t, slide)
+        return SlideScore(score: Double(a.matched) / Double(min(t.count, slide.count)),
+                          align: a, run: longestRun(t, slide))
+    }
+
     /// Fraction of `tail` words that line up with `slide` (0–1).
     static func score(tail: [String], slide: [String]) -> Double {
-        guard !tail.isEmpty, !slide.isEmpty else { return 0 }
-        return Double(align(tail, slide).matched) / Double(min(tail.count, slide.count))
+        measure(tail: tail, slide: slide).score
     }
 
     /// Decide whether to move off the current slide.
@@ -131,52 +180,74 @@ enum LyricMatcher {
         }
         let tail = Array(fresh.suffix(s.tailSize))
 
-        func score(_ idx: Int) -> (Double, Alignment) {
-            guard idx >= 0, idx < slides.count, !slides[idx].isEmpty else { return (0, .empty) }
-            let w = slides[idx]
-            let a = align(tail, w)
-            return (Double(a.matched) / Double(min(tail.count, w.count)), a)
+        func measureSlide(_ idx: Int) -> SlideScore {
+            guard idx >= 0, idx < slides.count else { return .zero }
+            return measure(tail: tail, slide: slides[idx])
         }
 
         let curWords: [String] = (current >= 0 && current < slides.count) ? slides[current] : []
-        let (curScore, curAlign) = score(current)
-        if current >= 0 && current < slides.count { d.scores[current] = curScore }
+        let cur = measureSlide(current)
+        if current >= 0 && current < slides.count { d.scores[current] = cur.score }
         let heardFrac = curWords.isEmpty ? 1.0 : Double(fresh.count) / Double(curWords.count)
 
         // Score the look-ahead window (for display and decision).
-        var candidates: [(Int, Double, Alignment)] = []
+        var candidates: [(Int, SlideScore)] = []
         let lower = max(0, current + 1)
         let upper = min(slides.count, lower + s.lookahead)
         if lower < upper {
             for j in lower..<upper where !slides[j].isEmpty {
-                let (sc, al) = score(j)
-                d.scores[j] = sc
-                candidates.append((j, sc, al))
+                let m = measureSlide(j)
+                d.scores[j] = m.score
+                candidates.append((j, m))
             }
         }
 
         // Lead mode: the singer has reached the last few words of the current slide.
-        if s.mode == .lead, !curWords.isEmpty, curScore >= s.threshold, heardFrac >= 0.5,
-           curAlign.last >= curWords.count - s.leadWords, current + 1 < slides.count {
+        if s.mode == .lead, !curWords.isEmpty, cur.score >= s.threshold, heardFrac >= 0.5,
+           cur.align.last >= curWords.count - s.leadWords, current + 1 < slides.count {
             d.target = current + 1
             d.reason = "reached end of slide \(current + 1)"
             return d
         }
 
-        // Follow (and fallback for lead): the singer has started a later slide.
-        for (j, sc, al) in candidates {
-            guard sc >= s.threshold else { continue }
-            let clearlyBetter = sc >= curScore + 0.15
-            // Handles repeated identical slides (e.g. chorus twice): most of the current slide
-            // has been heard and we're now hearing the *start* of the next one.
-            let looped = heardFrac >= 0.7 && Double(al.last) < max(1.0, Double(slides[j].count) * 0.6)
+        // Follow: the singer has started a later slide — confirmed by several words in a row.
+        for (j, m) in candidates {
+            let needRun = min(s.confirmWords, slides[j].count)
+            guard m.score >= s.threshold, m.run >= needRun else { continue }
+            let clearlyBetter = m.score >= cur.score + 0.15
+            // Repeated identical slides (e.g. chorus twice): most of the current slide has been
+            // heard and we're now hearing the *start* of the next one.
+            let looped = heardFrac >= 0.6 && Double(m.align.last) < max(1.0, Double(slides[j].count) * 0.6)
             if clearlyBetter || looped {
                 d.target = j
-                d.reason = "hearing slide \(j + 1) (\(Int(sc * 100))% match)"
+                d.reason = "hearing slide \(j + 1) (\(Int(m.score * 100))% match)"
                 return d
             }
         }
-        d.reason = curScore >= s.threshold ? "on slide \(current + 1)" : "no confident match"
+
+        // Jump: they've gone to a chorus/verse somewhere else in the song.
+        if s.jumpAnywhere, fresh.count >= s.confirmWords + 1 {
+            var found: [(Int, Double)] = []
+            for k in slides.indices {
+                if k == current || k == current - 1 || slides[k].isEmpty || (k >= lower && k < upper) { continue }
+                let m = measureSlide(k)
+                let needRun = min(slides[k].count, max(s.confirmWords + 1, 4))
+                if m.run >= needRun, m.score >= max(0.8, s.threshold + 0.2), m.score >= cur.score + 0.3 {
+                    found.append((k, m.score))
+                }
+            }
+            if let top = found.map({ $0.1 }).max() {
+                // Same lyrics can appear several times (chorus x3): take the nearest one ahead, else the nearest behind.
+                let near = found.filter { $0.1 >= top - 0.05 }.map { $0.0 }
+                let target = near.filter { $0 > current }.min() ?? near.max()!
+                d.target = target
+                d.scores[target] = top
+                d.reason = "jumped to slide \(target + 1) (\(Int(top * 100))% match)"
+                return d
+            }
+        }
+
+        d.reason = cur.score >= s.threshold ? "on slide \(current + 1)" : "no confident match"
         return d
     }
 }
