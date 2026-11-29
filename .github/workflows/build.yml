@@ -15,9 +15,19 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build LyricFollow.app
-        run: ./build_app.sh
+        run: |
+          set -o pipefail
+          ./build_app.sh 2>&1 | tee build.log
         env:
           BUILD_NUMBER: ${{ github.run_number }}
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          grep -E "error:|Error|failed|No such file" build.log | grep -v "^warning" | head -30 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done
+          tail -15 build.log | while IFS= read -r line; do echo "::warning::${line}"; done
 
       - name: Zip the app
         run: ditto -c -k --keepParent build/LyricFollow.app LyricFollow-mac.zip
